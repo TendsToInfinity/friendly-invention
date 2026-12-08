@@ -1,3 +1,4 @@
+import { ProviderFailure } from '@/server/assistant-resilience';
 import { contextWindow, readLines, type AssistantMessage } from '@/lib/assistant';
 
 const SYSTEM = [
@@ -17,7 +18,7 @@ export interface AssistantProvider {
 export const openAIProvider: AssistantProvider = {
   async *stream(messages, signal) {
     const key = process.env.OPENAI_API_KEY;
-    if (!key) throw new Error('Assistant provider is not configured');
+    if (!key) throw new ProviderFailure(false);
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       signal,
@@ -28,8 +29,11 @@ export const openAIProvider: AssistantProvider = {
         stream: true,
         max_completion_tokens: 1800,
       }),
-    });
-    if (!response.ok || !response.body) throw new Error('Assistant provider unavailable');
+    }).catch(() => { signal.throwIfAborted(); throw new ProviderFailure(true); });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ProviderFailure(response.status === 429 || response.status >= 500);
+    }
     let completed = false;
     for await (const line of readLines(response.body)) {
       if (!line.startsWith('data:')) continue;
@@ -39,14 +43,14 @@ export const openAIProvider: AssistantProvider = {
         error?: unknown;
         choices?: { delta?: { content?: string }; finish_reason?: string | null }[];
       };
-      if (event.error) throw new Error('Provider stream failed');
+      if (event.error) throw new ProviderFailure(false);
       const choice = event.choices?.[0];
       if (choice?.finish_reason && !['stop', 'length'].includes(choice.finish_reason)) {
-        throw new Error('Provider stopped unexpectedly');
+        throw new ProviderFailure(false);
       }
       if (typeof choice?.delta?.content === 'string') yield choice.delta.content;
       if (choice?.finish_reason === 'length') yield '\n\n[Response limit reached. Ask me to continue.]';
     }
-    if (!completed) throw new Error('Provider stream ended early');
+    if (!completed) throw new ProviderFailure(true);
   },
 };
