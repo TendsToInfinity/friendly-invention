@@ -1,0 +1,57 @@
+name: Mentora reliability checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '25 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mentora
+          POSTGRES_PASSWORD: ci-test-only
+          POSTGRES_DB: mentora_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mentora -d mentora_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://mentora:ci-test-only@localhost:5432/mentora_test
+      TEST_DATABASE_URL: postgresql://mentora:ci-test-only@localhost:5432/mentora_test
+      AUTH_SECRET: ci-test-only-not-for-production-123456789
+      AUTH_TRUST_HOST: 'true'
+      AI_PROVIDER: mock
+      MENTORA_ASSISTANT_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run db:deploy
+      - run: npm run lint
+      - run: npm run typecheck
+      # Existing integration tests clear the disposable test database.
+      - run: npm run test -- --no-file-parallelism
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - run: npm audit --audit-level=high
