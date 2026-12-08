@@ -1,7 +1,7 @@
 import { requireUserId, unauthorized, invalidPayload } from '@/lib/api';
 import { rateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { assistantIdSchema, assistantRequestSchema, MAX_TURNS, type AssistantEvent, type AssistantMessage } from '@/lib/assistant';
-import { assistantCircuit, CircuitOpen, configuredSecrets, guardedAnswer, hasSensitiveContent, reportIncident, SensitiveContent } from '@/server/assistant-resilience';
+import { assistantCircuit, CircuitOpen, configuredSecrets, guardedAnswer, hasSensitiveContent, ProviderFailure, reportIncident, SensitiveContent } from '@/server/assistant-resilience';
 import { openAIProvider } from '@/server/assistant-provider';
 import { deleteThread, getThread, listThreads, saveTurn } from '@/server/assistant-repository';
 
@@ -99,7 +99,9 @@ async function post(request: Request) {
   }
   const messages: AssistantMessage[] = [...(previous?.messages ?? []), { role: 'user', content }];
   const abort = new AbortController();
-  const signal = AbortSignal.any([request.signal, abort.signal, AbortSignal.timeout(45000)]);
+  const clientSignal = AbortSignal.any([request.signal, abort.signal]);
+  const deadline = AbortSignal.timeout(45000);
+  const signal = AbortSignal.any([clientSignal, deadline]);
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -109,8 +111,15 @@ async function post(request: Request) {
       try {
         // A complete answer is checked before either persistence or client delivery.
         const answer = await assistantCircuit.run(
-          () => guardedAnswer(() => openAIProvider.stream(messages, signal), signal, secrets),
-          signal,
+          async () => {
+            try {
+              return await guardedAnswer(() => openAIProvider.stream(messages, signal), signal, secrets);
+            } catch (error) {
+              if (deadline.aborted && !clientSignal.aborted && !(error instanceof SensitiveContent)) throw new ProviderFailure(true);
+              throw error;
+            }
+          },
+          clientSignal,
         );
         signal.throwIfAborted();
         const id = await saveTurn(userId, previous, [...messages, { role: 'assistant', content: answer }]);
@@ -118,7 +127,9 @@ async function post(request: Request) {
         emit({ type: 'delta', text: answer });
         emit({ type: 'done', id });
       } catch (error) {
-        if (!signal.aborted && !(error instanceof SensitiveContent) && !(error instanceof CircuitOpen)) reportIncident('provider_failed');
+        if (!clientSignal.aborted && !(error instanceof SensitiveContent) && !(error instanceof CircuitOpen)) {
+          reportIncident(error instanceof ProviderFailure ? 'provider_failed' : 'request_failed');
+        }
         const message = error instanceof SensitiveContent ? 'Response withheld because it may contain credentials.'
           : error instanceof CircuitOpen ? 'AI service is temporarily unavailable. Try again shortly.'
           : 'Could not complete and save the response. Please reopen your chat and retry.';

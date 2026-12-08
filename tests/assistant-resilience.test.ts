@@ -54,4 +54,16 @@ describe('assistant recovery and containment', () => {
     expect(await probe).toBe('ok');
     expect(await circuit.run(healthy, signal())).toBe('ok');
   });
+  it('does not let an earlier in-flight success close a newly opened circuit', async () => {
+    let now = 100;
+    const circuit = new RecoveryCircuit(1, 30000, () => now, report);
+    let release!: (value: string) => void;
+    const old = circuit.run(() => new Promise<string>(resolve => { release = resolve; }), signal());
+    await expect(circuit.run(async () => { throw new ProviderFailure(true); }, signal())).rejects.toBeInstanceOf(ProviderFailure);
+    release('late response');
+    await expect(old).resolves.toBe('late response');
+    await expect(circuit.run(async () => 'ok', signal())).rejects.toBeInstanceOf(CircuitOpen);
+    now += 30000;
+    await expect(circuit.run(async () => 'ok', signal())).resolves.toBe('ok');
+  });
 });

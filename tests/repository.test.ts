@@ -151,4 +151,25 @@ describe('server repository', () => {
     expect(attempts[0].score).toBe(2);
     expect(attempts[0].answers).toEqual([1, 2, 0]);
   });
+  it('isolates general assistant conversations and prevents stale or unauthorized writes', async () => {
+    const assistant = await import('@/server/assistant-repository');
+    const other = await repo.createUser('other-assistant@test.dev', 'password123');
+    const messages = [
+      { role: 'user' as const, content: 'First question' },
+      { role: 'assistant' as const, content: 'First answer' },
+    ];
+    const id = await assistant.saveTurn(userId, null, messages);
+    expect(id).not.toBeNull();
+    const thread = await assistant.getThread(userId, id!);
+    expect(thread?.messages).toEqual(messages);
+    expect(await assistant.getThread(other.id, id!)).toBeNull();
+    expect(await assistant.listThreads(other.id)).toEqual([]);
+    expect(await assistant.saveTurn(other.id, { id: id!, version: thread!.version }, messages)).toBeNull();
+    expect(await assistant.deleteThread(other.id, id!)).toBe(false);
+    const next = [...messages, { role: 'user' as const, content: 'Next' }, { role: 'assistant' as const, content: 'Answer' }];
+    expect(await assistant.saveTurn(userId, thread!, next)).toBe(id);
+    expect(await assistant.saveTurn(userId, thread!, messages)).toBeNull();
+    expect((await assistant.getThread(userId, id!))?.messages).toEqual(next);
+    expect(await assistant.deleteThread(userId, id!)).toBe(true);
+  });
 });
